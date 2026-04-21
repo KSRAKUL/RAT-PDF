@@ -1,0 +1,13 @@
+﻿Analyzing RatPDF...                                             
+
+warning - The value of the local variable 'themeMode' isn't used - lib\presentation\screens\home_screen.dart:69:11 - unused_local_variable
+
+flutter : 1 issue found. (ran in 3.3s)
+At line:1 char:1
++ flutter analyze 2>&1 | Out-File -FilePath 
+analyze_result.txt -Encodin ...
++ ~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (1 issue f 
+   ound. (ran in 3.3s):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
