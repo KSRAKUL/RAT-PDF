@@ -1,179 +1,117 @@
 import 'dart:io';
-import 'package:flutter/foundation.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:permission_handler/permission_handler.dart';
-import '../constants/app_constants.dart';
 
-/// Manages file storage directories and file operations
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+
+import '../errors/app_exception.dart';
+import '../utils/file_utils.dart';
+import 'permission_service.dart';
+
+/// Folders that RatPDF writes to.
+enum StorageFolder {
+  pdfs('PDFs'),
+  images('Images'),
+  documents('Documents'),
+  scans('Scans'),
+  compressed('Compressed'),
+  signatures('Signatures');
+
+  const StorageFolder(this.directoryName);
+
+  final String directoryName;
+}
+
+/// Reads and writes files under the RatPDF folder.
+///
+/// The folder is `/storage/emulated/0/RatPDF` when the user allows shared
+/// storage, otherwise it is private to the app.
 class StorageService {
-  static StorageService? _instance;
-  static StorageService get instance => _instance ??= StorageService._();
-  StorageService._();
+  StorageService({String? rootPath}) : _rootPath = rootPath;
+
+  static const _sharedRoot = '/storage/emulated/0/RatPDF';
+  static const _mediaScanner = MethodChannel('com.ratpdf/media_scanner');
 
   String? _rootPath;
-  bool _initialized = false;
 
-  /// Initializes storage directories. Must be called on app start.
-  Future<void> initialize() async {
-    if (_initialized) return;
+  Future<String> get rootPath async => _rootPath ??= await _resolveRoot();
 
-    try {
-      if (Platform.isAndroid) {
-        // Try external storage first if permission granted
-        final hasPermission = await _checkStoragePermission();
-        if (hasPermission) {
-          _rootPath = '/storage/emulated/0/${AppConstants.rootDirName}';
-          final testDir = Directory(_rootPath!);
-          try {
-            await testDir.create(recursive: true);
-            // Test if writable
-            final testFile = File('${_rootPath!}/.test_write');
-            await testFile.writeAsString('test');
-            await testFile.delete();
-            debugPrint('[StorageService] Using external storage: $_rootPath');
-          } catch (e) {
-            debugPrint('[StorageService] External storage not writable: $e');
-            _rootPath = null; // Fall back
-          }
-        }
+  /// Picks the root folder again, for example after permission was granted.
+  Future<void> refreshRoot() async => _rootPath = await _resolveRoot();
 
-        // Fallback to app-internal storage
-        if (_rootPath == null) {
-          final appDir = await getApplicationDocumentsDirectory();
-          _rootPath = '${appDir.path}/${AppConstants.rootDirName}';
-          debugPrint('[StorageService] Using internal storage: $_rootPath');
-        }
-      } else {
-        final appDir = await getApplicationDocumentsDirectory();
-        _rootPath = '${appDir.path}/${AppConstants.rootDirName}';
-      }
-
-      await _createDirectories();
-      _initialized = true;
-      debugPrint('[StorageService] Initialized at: $_rootPath');
-    } catch (e) {
-      debugPrint('[StorageService] ERROR during init: $e');
-      // Last resort fallback
-      final appDir = await getApplicationDocumentsDirectory();
-      _rootPath = '${appDir.path}/${AppConstants.rootDirName}';
-      await _createDirectories();
-      _initialized = true;
-    }
-  }
-
-  Future<bool> _checkStoragePermission() async {
-    try {
-      // Check MANAGE_EXTERNAL_STORAGE first (Android 11+)
-      if (await Permission.manageExternalStorage.isGranted) return true;
-      if (await Permission.storage.isGranted) return true;
-      return false;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  /// Creates all required subdirectories
-  Future<void> _createDirectories() async {
-    final dirs = [
-      rootPath,
-      pdfsPath,
-      imagesPath,
-      audioPath,
-      videosPath,
-      scansPath,
-      compressedPath,
-      documentsPath,
-    ];
-
-    for (final dirPath in dirs) {
+  Future<String> _resolveRoot() async {
+    if (await PermissionService.hasSharedStorage()) {
       try {
-        final dir = Directory(dirPath);
-        if (!await dir.exists()) {
-          await dir.create(recursive: true);
-          debugPrint('[StorageService] Created: $dirPath');
-        }
-      } catch (e) {
-        debugPrint('[StorageService] Failed to create $dirPath: $e');
+        final probe = File('$_sharedRoot/.write_test');
+        await probe.create(recursive: true);
+        await probe.delete();
+        return _sharedRoot;
+      } on FileSystemException catch (e) {
+        debugPrint('Shared storage is not writable: $e');
       }
     }
+    final appDirectory = await getApplicationDocumentsDirectory();
+    return p.join(appDirectory.path, 'RatPDF');
   }
 
-  // ───── Directory getters ─────
+  /// Writes [bytes] as "[name].[extension]" and returns the final path.
+  /// Existing files are never overwritten.
+  Future<String> write(
+    StorageFolder folder,
+    String name,
+    String extension,
+    Uint8List bytes,
+  ) async {
+    final directory = p.join(await rootPath, folder.directoryName);
+    await Directory(directory).create(recursive: true);
+    final file = File(_uniquePath(directory, name, extension));
+    await file.writeAsBytes(bytes, flush: true);
+    await _notifyMediaStore(file.path);
+    return file.path;
+  }
 
-  String get rootPath => _rootPath ?? '';
-  String get pdfsPath => '$rootPath/${AppConstants.pdfsDirName}';
-  String get imagesPath => '$rootPath/${AppConstants.imagesDirName}';
-  String get audioPath => '$rootPath/${AppConstants.audioDirName}';
-  String get videosPath => '$rootPath/${AppConstants.videosDirName}';
-  String get scansPath => '$rootPath/${AppConstants.scansDirName}';
-  String get compressedPath => '$rootPath/${AppConstants.compressedDirName}';
-  String get documentsPath => '$rootPath/${AppConstants.documentsDirName}';
-
-  /// Returns the directory path for a given file type
-  String getDirectoryForType(String type) {
-    switch (type.toLowerCase()) {
-      case 'pdf':
-        return pdfsPath;
-      case 'image':
-      case 'jpg':
-      case 'jpeg':
-      case 'png':
-      case 'webp':
-        return imagesPath;
-      case 'audio':
-      case 'mp3':
-      case 'wav':
-        return audioPath;
-      case 'video':
-      case 'mp4':
-        return videosPath;
-      case 'scan':
-        return scansPath;
-      case 'compressed':
-        return compressedPath;
-      default:
-        return rootPath;
+  /// Renames the file, keeping its extension, and returns the new path.
+  Future<String> rename(String path, String newName) async {
+    final clean = FileUtils.sanitizeName(newName);
+    if (clean.isEmpty) throw const AppException('Enter a valid file name');
+    if (clean == p.basenameWithoutExtension(path)) return path;
+    final file = File(path);
+    if (!file.existsSync()) {
+      throw const AppException('The file no longer exists');
     }
+    final target = _uniquePath(
+        p.dirname(path), clean, p.extension(path).replaceFirst('.', ''));
+    await file.rename(target);
+    await _notifyMediaStore(path);
+    await _notifyMediaStore(target);
+    return target;
   }
 
-  /// Deletes a file at the given path
-  Future<bool> deleteFile(String path) async {
+  Future<void> delete(String path) async {
+    final file = File(path);
+    if (!file.existsSync()) return;
+    await file.delete();
+    await _notifyMediaStore(path);
+  }
+
+  String _uniquePath(String directory, String name, String extension) {
+    final base = FileUtils.sanitizeName(name);
+    final suffix = extension.isEmpty ? '' : '.$extension';
+    var candidate = p.join(directory, '$base$suffix');
+    for (var i = 2; File(candidate).existsSync(); i++) {
+      candidate = p.join(directory, '$base ($i)$suffix');
+    }
+    return candidate;
+  }
+
+  /// Lets the Gallery and Files apps notice a change in shared storage.
+  Future<void> _notifyMediaStore(String path) async {
+    if (!path.startsWith(_sharedRoot)) return;
     try {
-      final file = File(path);
-      if (await file.exists()) {
-        await file.delete();
-        return true;
-      }
-      return false;
-    } catch (_) {
-      return false;
+      await _mediaScanner.invokeMethod<void>('scanFile', {'path': path});
+    } on Exception catch (e) {
+      debugPrint('Media scan failed: $e');
     }
-  }
-
-  /// Renames a file
-  Future<String?> renameFile(String oldPath, String newName) async {
-    try {
-      final file = File(oldPath);
-      final dir = file.parent.path;
-      final ext = oldPath.split('.').last;
-      final newPath = '$dir/$newName.$ext';
-      final renamed = await file.rename(newPath);
-      return renamed.path;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /// Request storage permission
-  Future<bool> requestStoragePermission() async {
-    if (!Platform.isAndroid) return true;
-
-    // Try MANAGE_EXTERNAL_STORAGE first (Android 11+)
-    var status = await Permission.manageExternalStorage.request();
-    if (status.isGranted) return true;
-
-    // Fallback to regular storage
-    status = await Permission.storage.request();
-    return status.isGranted;
   }
 }

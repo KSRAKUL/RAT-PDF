@@ -1,318 +1,203 @@
-import 'package:flutter/material.dart';
-import '../../../core/constants/app_colors.dart';
+import 'dart:typed_data';
 
-/// ProScan-style scanner screen — dark camera UI with mode tabs
-class ScannerScreen extends StatefulWidget {
+import 'package:camera/camera.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../../core/services/pdf_builder.dart';
+import '../../../core/services/storage_service.dart';
+import '../../../core/utils/file_utils.dart';
+import '../../../core/widgets/empty_state.dart';
+import '../../../core/widgets/result_card.dart';
+import '../../../core/widgets/section_title.dart';
+import '../../../core/widgets/tool_scaffold.dart';
+import '../../../core/widgets/tool_state.dart';
+import '../../../data/models/file_record.dart';
+import '../../../providers/file_library_provider.dart';
+import '../services/scan_processor.dart';
+import 'adjust_page_screen.dart';
+import 'capture_screen.dart';
+
+/// Collects scanned pages and saves them as one PDF.
+class ScannerScreen extends ConsumerStatefulWidget {
   const ScannerScreen({super.key});
 
   @override
-  State<ScannerScreen> createState() => _ScannerScreenState();
+  ConsumerState<ScannerScreen> createState() => _ScannerScreenState();
 }
 
-class _ScannerScreenState extends State<ScannerScreen> {
-  int _selectedMode = 2; // 0=Book, 1=ID Card, 2=Document, 3=Business Card, 4=Whiteboard
-  bool _flashOn = false;
+class _ScannerScreenState extends ConsumerState<ScannerScreen> with ToolState {
+  final List<Uint8List> _pages = [];
 
-  final _modes = ['Book', 'ID Card', 'Document', 'Business Card', 'Whiteboard'];
+  Future<void> _capture() async {
+    final photo = await Navigator.of(context).push(
+      MaterialPageRoute<XFile>(builder: (_) => const CaptureScreen()),
+    );
+    if (photo != null) await _addPage(await photo.readAsBytes());
+  }
+
+  Future<void> _import() async {
+    for (final file in await pick(FileKind.image, multiple: true)) {
+      if (!mounted) return;
+      await _addPage(await file.read());
+    }
+  }
+
+  Future<void> _addPage(Uint8List photo) async {
+    Uint8List? upright;
+    await runTask('Preparing page', () async {
+      upright = await ScanProcessor.normalize(photo);
+    });
+    if (upright == null || !mounted) return;
+    final page = await Navigator.of(context).push(
+      MaterialPageRoute<Uint8List>(
+        builder: (_) => AdjustPageScreen(photo: upright!),
+      ),
+    );
+    if (page != null && mounted) setState(() => _pages.add(page));
+  }
+
+  Future<void> _save() => runTask('Saving PDF', () async {
+        results = [
+          await ref.read(fileLibraryProvider.notifier).save(
+                folder: StorageFolder.scans,
+                name: FileUtils.timestampedName('scan'),
+                extension: 'pdf',
+                bytes: await PdfBuilder.fromImages(_pages),
+                category: 'scanned',
+              ),
+        ];
+        _pages.clear();
+      });
+
+  Future<void> _confirmExit() async {
+    final leave = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Discard scanned pages?'),
+        content: const Text('These pages have not been saved as a PDF yet.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Keep scanning'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Discard'),
+          ),
+        ],
+      ),
+    );
+    if ((leave ?? false) && mounted) Navigator.of(context).pop();
+  }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: AppColors.scannerBg,
-      body: SafeArea(
-        child: Column(
-          children: [
-            // Top bar
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              child: Row(
-                children: [
-                  IconButton(
-                    icon: const Icon(Icons.arrow_back_rounded,
-                        color: Colors.white),
-                    onPressed: () => Navigator.pop(context),
-                  ),
-                  const Spacer(),
-                  // Toolbar icons
-                  IconButton(
-                    icon: const Icon(Icons.bookmark_border_rounded,
-                        color: Colors.white, size: 22),
-                    onPressed: () {},
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.auto_fix_high_rounded,
-                        color: Colors.white, size: 22),
-                    onPressed: () {},
-                  ),
-                  IconButton(
-                    icon: Icon(
-                      _flashOn
-                          ? Icons.flash_on_rounded
-                          : Icons.flash_off_rounded,
-                      color: _flashOn ? AppColors.warning : Colors.white,
-                      size: 22,
-                    ),
-                    onPressed: () => setState(() => _flashOn = !_flashOn),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.settings_rounded,
-                        color: Colors.white, size: 22),
-                    onPressed: () {},
-                  ),
-                ],
-              ),
-            ),
-
-            // Camera preview area
-            Expanded(
-              child: Container(
-                margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                decoration: BoxDecoration(
-                  color: Colors.black45,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Stack(
-                  children: [
-                    // Placeholder camera view
-                    Center(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(Icons.document_scanner_rounded,
-                              size: 56,
-                              color: Colors.white.withValues(alpha: 0.2)),
-                          const SizedBox(height: 12),
-                          Text('Camera preview here',
-                              style: TextStyle(
-                                  color: Colors.white.withValues(alpha: 0.4),
-                                  fontSize: 14)),
-                          const SizedBox(height: 4),
-                          Text('Point at a document to scan',
-                              style: TextStyle(
-                                  color: Colors.white.withValues(alpha: 0.25),
-                                  fontSize: 12)),
-                        ],
-                      ),
-                    ),
-
-                    // Blue corner markers
-                    ..._buildCornerMarkers(),
-                  ],
+    return PopScope(
+      canPop: _pages.isEmpty,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && busyMessage == null) _confirmExit();
+      },
+      child: ToolScaffold(
+        title: 'Scan document',
+        busyMessage: busyMessage,
+        actionLabel: _pages.isEmpty
+            ? null
+            : 'Save ${_pages.length} '
+                '${_pages.length == 1 ? 'page' : 'pages'} as PDF',
+        actionIcon: Icons.picture_as_pdf_outlined,
+        onAction: _save,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: _capture,
+                  icon: const Icon(Icons.photo_camera_outlined),
+                  label: const Text('Camera'),
                 ),
               ),
-            ),
-
-            // Mode tabs
-            Container(
-              height: 42,
-              margin: const EdgeInsets.symmetric(horizontal: 16),
-              child: ListView.builder(
-                scrollDirection: Axis.horizontal,
-                itemCount: _modes.length,
-                itemBuilder: (context, index) {
-                  final isSelected = index == _selectedMode;
-                  return GestureDetector(
-                    onTap: () => setState(() => _selectedMode = index),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 16, vertical: 8),
-                      margin: const EdgeInsets.only(right: 8),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(20),
-                        color: isSelected
-                            ? AppColors.accent.withValues(alpha: 0.15)
-                            : Colors.transparent,
-                      ),
-                      child: Center(
-                        child: Text(
-                          _modes[index],
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: isSelected
-                                ? FontWeight.w600
-                                : FontWeight.w400,
-                            color: isSelected
-                                ? AppColors.accent
-                                : Colors.white.withValues(alpha: 0.5),
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                },
+              const SizedBox(width: 12),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _import,
+                  icon: const Icon(Icons.photo_library_outlined),
+                  label: const Text('Gallery'),
+                ),
+              ),
+            ],
+          ),
+          ResultCard(files: results),
+          if (_pages.isEmpty && results.isEmpty)
+            const Padding(
+              padding: EdgeInsets.only(top: 60),
+              child: EmptyState(
+                icon: Icons.document_scanner_outlined,
+                title: 'No pages yet',
+                message: 'Photograph a page or import photos, then adjust the '
+                    'corners and choose a filter',
               ),
             ),
-
-            const SizedBox(height: 16),
-
-            // Camera controls
-            Padding(
-              padding: const EdgeInsets.fromLTRB(40, 0, 40, 24),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  // Gallery
-                  Container(
-                    width: 48,
-                    height: 48,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(12),
-                      color: AppColors.scannerToolbar,
-                      border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.1)),
-                    ),
-                    child: const Icon(Icons.photo_library_rounded,
-                        color: Colors.white70, size: 22),
+          if (_pages.isNotEmpty) ...[
+            SectionTitle('Pages (${_pages.length})'),
+            GridView.count(
+              crossAxisCount: 3,
+              crossAxisSpacing: 10,
+              mainAxisSpacing: 10,
+              childAspectRatio: 0.72,
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              children: [
+                for (final (index, page) in _pages.indexed)
+                  _PageThumbnail(
+                    page: page,
+                    number: index + 1,
+                    onRemove: () => setState(() => _pages.removeAt(index)),
                   ),
-
-                  // Shutter button
-                  GestureDetector(
-                    onTap: () {
-                      // Capture
-                    },
-                    child: Container(
-                      width: 72,
-                      height: 72,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        border: Border.all(color: Colors.white, width: 3),
-                      ),
-                      child: Container(
-                        margin: const EdgeInsets.all(4),
-                        decoration: const BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: Colors.white,
-                        ),
-                      ),
-                    ),
-                  ),
-
-                  // Last capture preview
-                  Container(
-                    width: 48,
-                    height: 48,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(12),
-                      color: AppColors.scannerToolbar,
-                      border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.1)),
-                    ),
-                    child: const Icon(Icons.crop_original_rounded,
-                        color: Colors.white70, size: 22),
-                  ),
-                ],
-              ),
+              ],
             ),
           ],
-        ),
-      ),
-    );
-  }
-
-  List<Widget> _buildCornerMarkers() {
-    const markerSize = 30.0;
-    const markerThickness = 3.0;
-    const inset = 24.0;
-    const color = AppColors.scannerMarker;
-
-    return [
-      // Top-left
-      Positioned(
-        top: inset,
-        left: inset,
-        child: _cornerMarker(color, markerSize, markerThickness,
-            topLeft: true),
-      ),
-      // Top-right
-      Positioned(
-        top: inset,
-        right: inset,
-        child: _cornerMarker(color, markerSize, markerThickness,
-            topRight: true),
-      ),
-      // Bottom-left
-      Positioned(
-        bottom: inset,
-        left: inset,
-        child: _cornerMarker(color, markerSize, markerThickness,
-            bottomLeft: true),
-      ),
-      // Bottom-right
-      Positioned(
-        bottom: inset,
-        right: inset,
-        child: _cornerMarker(color, markerSize, markerThickness,
-            bottomRight: true),
-      ),
-    ];
-  }
-
-  Widget _cornerMarker(Color color, double size, double thickness,
-      {bool topLeft = false,
-      bool topRight = false,
-      bool bottomLeft = false,
-      bool bottomRight = false}) {
-    return SizedBox(
-      width: size,
-      height: size,
-      child: CustomPaint(
-        painter: _CornerPainter(
-          color: color,
-          thickness: thickness,
-          topLeft: topLeft,
-          topRight: topRight,
-          bottomLeft: bottomLeft,
-          bottomRight: bottomRight,
-        ),
+        ],
       ),
     );
   }
 }
 
-class _CornerPainter extends CustomPainter {
-  final Color color;
-  final double thickness;
-  final bool topLeft, topRight, bottomLeft, bottomRight;
-
-  _CornerPainter({
-    required this.color,
-    required this.thickness,
-    this.topLeft = false,
-    this.topRight = false,
-    this.bottomLeft = false,
-    this.bottomRight = false,
+class _PageThumbnail extends StatelessWidget {
+  const _PageThumbnail({
+    required this.page,
+    required this.number,
+    required this.onRemove,
   });
 
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = color
-      ..strokeWidth = thickness
-      ..strokeCap = StrokeCap.round
-      ..style = PaintingStyle.stroke;
+  final Uint8List page;
+  final int number;
+  final VoidCallback onRemove;
 
-    if (topLeft) {
-      canvas.drawLine(Offset(0, 0), Offset(size.width, 0), paint);
-      canvas.drawLine(Offset(0, 0), Offset(0, size.height), paint);
-    }
-    if (topRight) {
-      canvas.drawLine(Offset(0, 0), Offset(size.width, 0), paint);
-      canvas.drawLine(
-          Offset(size.width, 0), Offset(size.width, size.height), paint);
-    }
-    if (bottomLeft) {
-      canvas.drawLine(Offset(0, size.height), Offset(size.width, size.height),
-          paint);
-      canvas.drawLine(Offset(0, 0), Offset(0, size.height), paint);
-    }
-    if (bottomRight) {
-      canvas.drawLine(Offset(0, size.height), Offset(size.width, size.height),
-          paint);
-      canvas.drawLine(
-          Offset(size.width, 0), Offset(size.width, size.height), paint);
-    }
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Image.memory(page, fit: BoxFit.cover, cacheWidth: 360),
+          Positioned(
+            left: 6,
+            bottom: 6,
+            child: CircleAvatar(radius: 13, child: Text('$number')),
+          ),
+          Positioned(
+            right: 2,
+            top: 2,
+            child: IconButton.filledTonal(
+              tooltip: 'Remove page $number',
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.close_rounded, size: 18),
+              onPressed: onRemove,
+            ),
+          ),
+        ],
+      ),
+    );
   }
-
-  @override
-  bool shouldRepaint(covariant _CornerPainter old) => false;
 }

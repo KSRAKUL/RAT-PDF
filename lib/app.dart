@@ -1,28 +1,25 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'core/theme/app_theme.dart';
-import 'core/constants/app_strings.dart';
-import 'presentation/providers/theme_provider.dart';
-import 'presentation/screens/splash_screen.dart';
 
-/// Root MaterialApp widget for RatPDF
+import 'core/constants/app_constants.dart';
+import 'core/theme/app_theme.dart';
+import 'features/splash/splash_screen.dart';
+import 'providers/settings_provider.dart';
+
+/// Root widget: theme and entry screen.
 class RatPdfApp extends ConsumerWidget {
   const RatPdfApp({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final themeMode = ref.watch(themeModeProvider);
+    final accent = ref.watch(accentProvider);
 
     return MaterialApp(
-      title: AppStrings.homeTitle,
+      title: AppConstants.appName,
       debugShowCheckedModeBanner: false,
-
-      // Material 3 theme
-      theme: AppTheme.lightTheme,
-      darkTheme: AppTheme.darkTheme,
-      themeMode: themeMode,
-
-      // Start at splash screen
+      theme: AppTheme.light(accent),
+      darkTheme: AppTheme.dark(accent),
+      themeMode: ref.watch(themeModeProvider),
       home: const SplashScreen(),
     );
   }
